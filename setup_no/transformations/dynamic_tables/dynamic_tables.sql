@@ -106,7 +106,10 @@ AS
             ON t1.product_id = p.product_id      
 ;
 
-select * from demo.dt_demo.sales_report;
+select * from demo.dt_demo.sales_report; --5,000
+
+-- Add new records
+insert into demo.dt_demo.orders select * from table(demo.dt_demo.generate_sales_data(2000));
 
 select count(*) from demo.dt_demo.sales_report;
 
