@@ -51,6 +51,9 @@ Verify data was loaded and table has rows. NOTE: you cannot view data as it's >1
 select count(*) 
 from demo.geospatial.data_staging;
 
+select *
+from demo.geospatial.data_staging;
+
 /*=====================================================================================================================================
 Query flatten data so it can be viewed in the results. 
 =====================================================================================================================================*/
@@ -96,7 +99,7 @@ https://app.snowflake.com/marketplace/listing/GZSTZ745B6V/accuweather%C2%AE-data
 Explore shared weather data. 
 =====================================================================================================================================*/
 SELECT 
-    CITY_NAME,
+    LOCATION_NAME AS CITY_NAME,
     LATITUDE,
     LONGITUDE,
     DATETIME,
@@ -108,7 +111,7 @@ SELECT
     WIND_GUST,
     WIND_SPEED,
     *
-FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.HISTORICAL.TOP_CITY_HOURLY_IMPERIAL;
+FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.PUBLIC.VW_CITY_HOURLY_IMPERIAL_V1_0;
 
 /*=====================================================================================================================================
 We now want to take all our roadway linstrings, and only return those roadways where we have weather data within a 10 miles distance of 
@@ -116,8 +119,8 @@ the city's geopoint. In other words, we only want to analyze the roadways were w
 =====================================================================================================================================*/
 create or replace table demo.geospatial.national_highway_system_subset AS (
 with distinct_cities as ( --returns 50 rows
-    SELECT DISTINCT CITY_NAME, LATITUDE, LONGITUDE
-    FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.HISTORICAL.TOP_CITY_HOURLY_IMPERIAL
+    SELECT DISTINCT LOCATION_NAME AS CITY_NAME, LATITUDE, LONGITUDE
+    FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.PUBLIC.VW_CITY_HOURLY_IMPERIAL_V1_0
 )
 select 
     c.city_name,
@@ -154,8 +157,8 @@ Run a query to see how many intersections each city has based on available geojs
 alter warehouse my_compute_warehouse set warehouse_size = medium;
 
 with distinct_cities as ( --returns 50 rows
-    SELECT DISTINCT CITY_NAME, LATITUDE, LONGITUDE
-    FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.HISTORICAL.TOP_CITY_HOURLY_IMPERIAL
+    SELECT DISTINCT LOCATION_NAME AS CITY_NAME, LATITUDE, LONGITUDE
+    FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.PUBLIC.VW_CITY_HOURLY_IMPERIAL_V1_0
 )
 
 select 
@@ -177,28 +180,45 @@ order by intersection_cnt desc;
 
 /*=====================================================================================================================================
 Were there any cities that had rain on the sample weather? How many roadways were impacted by rainfall? Break out rainfall by hour. 
+
+aggregate weather per city/hour first, then join to roadways, so precipitation is not 
+multiplied by the number of nearby segments. roadway_segments_impacted is the distinct count of segments within 20 miles.
 =====================================================================================================================================*/
+with rain as (
+    select 
+        location_name as city_name,
+        latitude,
+        longitude,
+        date_part('hour', datetime) as hour,
+        avg(minutes_of_rain)::int as minutes_of_rain,
+        cast(sum(precipitation_lwe) as numeric(38,2)) as total_precipitation,
+        cast(avg(temperature) as numeric(38,2)) as avg_temperature
+    from 
+        ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.PUBLIC.VW_CITY_HOURLY_IMPERIAL_V1_0
+    where 
+        precipitation_type = 1 --Rain
+    group by 
+        location_name, latitude, longitude, date_part('hour', datetime)
+)
 select 
-    c.city_name,
-    date_part('hour',c.datetime) as hour,
-    avg(c.minutes_of_rain)::int as minutes_of_rain,
-    cast(sum(c.precipitation_lwe) as numeric(38,2)) as total_precipitation,
-    cast(avg(c.temperature) as numeric(38,2)) as avg_termperature,
-    count(h.geography_linestring) as roadway_segments_impacted
+    r.city_name,
+    r.hour,
+    r.minutes_of_rain,
+    r.total_precipitation,
+    r.avg_temperature,
+    count(distinct h.object_id) as roadway_segments_impacted
 from 
-    ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.HISTORICAL.TOP_CITY_HOURLY_IMPERIAL as c 
-    inner join demo.geospatial.national_highway_system as h  
+    rain as r
+    inner join demo.geospatial.national_highway_system as h
     ON ST_DWITHIN( --Geojoin
-        ST_POINT(c.LONGITUDE, c.LATITUDE),
-        h.GEOGRAPHY_LINESTRING,
+        ST_POINT(r.longitude, r.latitude),
+        h.geography_linestring,
         32186.9)  -- 20 miles in meters
-where 
-    c.precipitation_type = 1 --Rain 
 group by 
-    c.city_name,
-    date_part('hour',c.datetime)
+    r.city_name, r.hour, r.minutes_of_rain, r.total_precipitation, r.avg_temperature
 order by 
-    hour 
+    city_name,
+    hour
         ;
 
 /*=====================================================================================================================================

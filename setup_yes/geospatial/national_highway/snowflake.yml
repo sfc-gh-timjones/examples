@@ -1,0 +1,10 @@
+definition_version: 2
+entities:
+  streamlit_app:
+    type: streamlit
+    main_file: highway_visualization.py
+    title: "national_highway"
+    artifacts:
+      - pyproject.toml
+      - highway_visualization.py
+      - .streamlit/config.toml

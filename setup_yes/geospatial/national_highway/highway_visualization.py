@@ -1,172 +1,151 @@
 # Import python packages
-import streamlit as st
+import json
+import os
+
+import altair as alt
 import pandas as pd
 import pydeck as pdk
-from snowflake.snowpark.context import get_active_session
-import plotly.express as px
-import plotly.graph_objects as go
+import streamlit as st
 
 # Set page config for wide layout
 st.set_page_config(page_title="Highway Weather Visualization", layout="wide")
-
-# CSS to maximize canvas width and reduce white space
-st.markdown("""
-<style>
-/* Force maximum width usage */
-.main > div {
-    max-width: 100% !important;
-    padding-left: 1rem !important;
-    padding-right: 1rem !important;
-}
-
-/* Remove Streamlit's default container width limits */
-.block-container {
-    max-width: 100% !important;
-    padding-left: 1rem !important;
-    padding-right: 1rem !important;
-}
-
-/* Smaller cursor on map */
-.mapboxgl-canvas-container canvas {
-    cursor: crosshair !important;
-}
-
-/* Force full width for all content */
-.stApp > div:first-child {
-    max-width: 100% !important;
-}
-
-/* Remove default margins */
-.css-1d391kg {
-    padding: 1rem !important;
-}
-</style>
-""", unsafe_allow_html=True)
 
 # Write directly to the app
 st.title("🛣️ Los Angeles Highway System Visualization")
 st.write("Interactive visualization of Los Angeles highway data with geospatial analysis")
 st.info("🌴 **Displaying highways for city: Los Angeles** from `demo.geospatial.national_highway_system_subset`")
 
-# Get the current credentials
-session = get_active_session()
-
-# Sidebar for controls
-
+# Snowflake connection (embedded identity in Streamlit in Snowflake)
+conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL"))
 
 # Hour filter for weather data
 st.sidebar.subheader("⏰ Time Filter")
 
 # Initialize session state for hour range and map view
-if 'hour_range' not in st.session_state:
-    st.session_state.hour_range = (0, 23)
-if 'map_view_state' not in st.session_state:
+if "hour_slider" not in st.session_state:
+    st.session_state.hour_slider = (0, 23)
+if "map_view_state" not in st.session_state:
     st.session_state.map_view_state = {
-        'latitude': 36.7783,
-        'longitude': -119.4179,
-        'zoom': 6,
-        'pitch': 0
+        "latitude": 34.0522,
+        "longitude": -118.2437,
+        "zoom": 9,
+        "pitch": 0,
     }
+
+
+def set_hours(start, end):
+    st.session_state.hour_slider = (start, end)
+
 
 # Quick time presets in sidebar
 st.sidebar.markdown("**Quick Presets:**")
 col1, col2 = st.sidebar.columns(2)
 with col1:
-    if st.button("12 AM - 4 AM", key="preset1"):
-        st.session_state.hour_range = (0, 3)
-    if st.button("8 AM - 12 PM", key="preset3"):
-        st.session_state.hour_range = (8, 11)
-    if st.button("4 PM - 8 PM", key="preset5"):
-        st.session_state.hour_range = (16, 19)
+    st.button("12 AM - 4 AM", key="preset1", on_click=set_hours, args=(0, 3))
+    st.button("8 AM - 12 PM", key="preset3", on_click=set_hours, args=(8, 11))
+    st.button("4 PM - 8 PM", key="preset5", on_click=set_hours, args=(16, 19))
 with col2:
-    if st.button("4 AM - 8 AM", key="preset2"):
-        st.session_state.hour_range = (4, 7)
-    if st.button("12 PM - 4 PM", key="preset4"):
-        st.session_state.hour_range = (12, 15)
-    if st.button("8 PM - 12 AM", key="preset6"):
-        st.session_state.hour_range = (20, 23)
+    st.button("4 AM - 8 AM", key="preset2", on_click=set_hours, args=(4, 7))
+    st.button("12 PM - 4 PM", key="preset4", on_click=set_hours, args=(12, 15))
+    st.button("8 PM - 12 AM", key="preset6", on_click=set_hours, args=(20, 23))
 
-if st.sidebar.button("All Hours", key="preset_all"):
-    st.session_state.hour_range = (0, 23)
+st.sidebar.button("All Hours", key="preset_all", on_click=set_hours, args=(0, 23))
 
 hour_range = st.sidebar.slider(
     "Select hour range for weather data",
     min_value=0,
     max_value=23,
-    value=st.session_state.hour_range,
     help="Filter weather data by hour of day (0 = midnight, 23 = 11 PM)",
-    key="hour_slider"
+    key="hour_slider",
 )
 
-# Main query
-@st.cache_data
-def load_highway_data(hour_start, hour_end):
-    # Query with weather data joined and filtered by hour
-    query = f"""
-    WITH weather_summary AS (
-        SELECT 
-            CITY_NAME,
-            MAX(DATE(DATETIME)) AS LATEST_DATE,
-            ROUND(AVG(HUMIDITY_RELATIVE), 1) AS AVG_HUMIDITY,
-            ROUND(SUM(RAIN_LWE), 2) AS TOTAL_PRECIPITATION,
-            SUM(MINUTES_OF_PRECIPITATION) AS TOTAL_PRECIP_MINUTES,
-            ROUND(AVG(TEMPERATURE), 1) AS AVG_TEMPERATURE,
-            ROUND(AVG(WIND_SPEED), 1) AS AVG_WIND_SPEED
-        FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.HISTORICAL.TOP_CITY_HOURLY_IMPERIAL
-        WHERE CITY_NAME = 'Los Angeles'
-        AND DATE_PART('HH', DATETIME) BETWEEN {hour_start} AND {hour_end}
-        GROUP BY CITY_NAME
-    )
-    SELECT 
-        h.* EXCLUDE (AVERAGE_ANNUAL_DAILY_TRAFFIC),
-        -- Use pre-computed GeoJSON column
-        h.GEOJSON as geojson_geometry,
-        -- Include traffic data with comma formatting
-        TO_CHAR(h.AVERAGE_ANNUAL_DAILY_TRAFFIC, '999,999,999') AS AVERAGE_ANNUAL_DAILY_TRAFFIC,
-        -- Add weather data
-        w.LATEST_DATE,
-        w.AVG_HUMIDITY,
-        w.TOTAL_PRECIPITATION,
-        w.TOTAL_PRECIP_MINUTES,
-        w.AVG_TEMPERATURE,
-        w.AVG_WIND_SPEED
-    FROM DEMO.GEOSPATIAL.NATIONAL_HIGHWAY_SYSTEM_SUBSET h
-    LEFT JOIN weather_summary w ON h.CITY_NAME = w.CITY_NAME
-    WHERE h.CITY_NAME = 'Los Angeles'
-    """
-    
-    return session.sql(query).to_pandas()
 
-# Weather trends query
-@st.cache_data
-def load_weather_trends(hour_start, hour_end):
-    query = f"""
-    SELECT 
-        CITY_NAME,
-        DATETIME,
-        DATE_PART('HH',DATETIME) as Hour_of_Day,
-        HUMIDITY_RELATIVE,
-        MINUTES_OF_PRECIPITATION,
-        RAIN_LWE,
-        TEMPERATURE,
-        WIND_GUST,
-        WIND_SPEED
-    FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.HISTORICAL.TOP_CITY_HOURLY_IMPERIAL
-    WHERE CITY_NAME = 'Los Angeles'
-    AND DATE_PART('HH', DATETIME) BETWEEN {hour_start} AND {hour_end}
-    ORDER BY DATETIME
-    """
-    
-    return session.sql(query).to_pandas()
+# Highway segments do not depend on the hour filter, so they are loaded once and cached
+@st.cache_data(ttl="1h")
+def load_highway_data() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT
+            OBJECT_ID,
+            SIGN1,
+            MILES::FLOAT AS MILES,
+            SPEED_LIMIT::INT AS SPEED_LIMIT,
+            YEAR::INT AS YEAR,
+            TRIM(TO_CHAR(AVERAGE_ANNUAL_DAILY_TRAFFIC, '999,999,999')) AS AVERAGE_ANNUAL_DAILY_TRAFFIC,
+            GEOJSON::VARCHAR AS GEOJSON_GEOMETRY
+        FROM DEMO.GEOSPATIAL.NATIONAL_HIGHWAY_SYSTEM_SUBSET
+        WHERE CITY_NAME = 'Los Angeles'
+        """,
+        ttl=0,
+    )
+
+
+# Weather aggregated by hour of day in SQL, filtered by the selected hour range
+@st.cache_data(ttl="1h")
+def load_hourly_weather(hour_start: int, hour_end: int) -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT
+            DATE_PART('HH', DATETIME)::INT AS HOUR_OF_DAY,
+            ROUND(AVG(HUMIDITY_RELATIVE), 1)::FLOAT AS HUMIDITY_RELATIVE,
+            ROUND(AVG(TEMPERATURE), 1)::FLOAT AS TEMPERATURE,
+            ROUND(AVG(WIND_SPEED), 1)::FLOAT AS WIND_SPEED,
+            ROUND(AVG(WIND_GUST), 1)::FLOAT AS WIND_GUST,
+            ROUND(SUM(RAIN_LWE), 2)::FLOAT AS RAIN_LWE,
+            SUM(MINUTES_OF_PRECIPITATION)::INT AS MINUTES_OF_PRECIPITATION,
+            MAX(DATE(DATETIME)) AS LATEST_DATE
+        FROM ACCUWEATHERS_HISTORICAL_WEATHER_DATA_SAMPLE.PUBLIC.VW_CITY_HOURLY_IMPERIAL_V1_0
+        WHERE LOCATION_NAME = 'Los Angeles'
+          AND DATE_PART('HH', DATETIME) BETWEEN ? AND ?
+        GROUP BY HOUR_OF_DAY
+        ORDER BY HOUR_OF_DAY
+        """,
+        params=[hour_start, hour_end],
+        ttl=0,
+    )
+
+
+# Convert GeoJSON strings to coordinate arrays for PathLayer
+def parse_geojson_coordinates(geojson_value):
+    try:
+        geojson = json.loads(geojson_value) if isinstance(geojson_value, str) else geojson_value
+        coords = []
+        if geojson["type"] == "LineString":
+            coords = geojson["coordinates"]
+        elif geojson["type"] == "MultiLineString":
+            # For MultiLineString, return the first linestring
+            coords = geojson["coordinates"][0] if geojson["coordinates"] else []
+        # Simplify coordinates to reduce data size (keep ~10 points max)
+        if len(coords) > 20:
+            step = max(1, len(coords) // 10)
+            coords = coords[::step]
+        return coords
+    except (TypeError, KeyError, ValueError, IndexError):
+        return []
+
+
+@st.cache_data(ttl="1h")
+def build_paths(highways: pd.DataFrame) -> pd.DataFrame:
+    out = highways.copy()
+    out["path"] = out["GEOJSON_GEOMETRY"].apply(parse_geojson_coordinates)
+    out = out[out["path"].apply(len) > 0].drop(columns=["GEOJSON_GEOMETRY"])
+    return out
+
 
 # Load data
 with st.spinner("Loading highway and weather data..."):
-    df = load_highway_data(hour_range[0], hour_range[1])
-    weather_df = load_weather_trends(hour_range[0], hour_range[1])
+    df = load_highway_data()
+    hourly_weather = load_hourly_weather(hour_range[0], hour_range[1])
 
 if df.empty:
     st.warning("No highway data found with the current filters. Try expanding your search criteria.")
     st.stop()
+
+hour_text = (
+    f"Hours {hour_range[0]}:00-{hour_range[1]}:00"
+    if hour_range[0] != hour_range[1]
+    else f"Hour {hour_range[0]}:00"
+)
 
 # Display summary statistics
 col1, col2, col3 = st.columns(3)
@@ -176,266 +155,166 @@ with col2:
     st.metric("Total Roadway Miles", f"{df['MILES'].sum():.0f} mi")
 with col3:
     # Only calculate avg speed limit for speeds > 0
-    speed_data = df[df['SPEED_LIMIT'] > 0]['SPEED_LIMIT']
-    if len(speed_data) > 0:
-        avg_speed = speed_data.mean()
-        st.metric("Avg Speed Limit", f"{avg_speed:.0f} mph")
-    else:
-        st.metric("Avg Speed Limit", "N/A")
-
-# Show data processing info
-if not df.empty and 'path' in df.columns:
-    valid_paths = df['path'].apply(len) > 0
-    st.write(f"✅ Successfully processed {valid_paths.sum():,} highway geometries for visualization")
-
+    speed_data = df[df["SPEED_LIMIT"] > 0]["SPEED_LIMIT"]
+    st.metric("Avg Speed Limit", f"{speed_data.mean():.0f} mph" if len(speed_data) > 0 else "N/A")
 
 # Create tabs for different visualizations
 tab1, tab2, tab3 = st.tabs(["🗺️ Map View", "🌤️ Weather Trends", "📊 Analytics"])
 
 with tab1:
     st.subheader("Highway Network Map")
-    
-    # Show current time filter
-    hour_text = f"Hours {hour_range[0]}:00-{hour_range[1]}:00" if hour_range[0] != hour_range[1] else f"Hour {hour_range[0]}:00"
     st.info(f"**Current Time Filter:** {hour_text} (Use sidebar to change)")
-    
-    # CSS to make the map use full screen width
-    st.markdown("""
-    <style>
-    .stApp > div:first-child > div:first-child > div:first-child {
-        padding: 0;
-        margin: 0;
-    }
-    .main .block-container {
-        max-width: 100vw;
-        width: 100vw;
-        padding: 0;
-        margin: 0;
-    }
-    .element-container {
-        width: 100%;
-    }
-    div[data-testid="stDecoration"] {
-        display: none;
-    }
-    </style>
-    """, unsafe_allow_html=True)
-    
-    # Create map layers
-    if not df.empty:
-        layers = []
-        
-        # Convert GeoJSON strings to coordinate arrays for PathLayer
-        def parse_geojson_coordinates(geojson_str):
-            import json
-            try:
-                geojson = json.loads(geojson_str)
-                coords = []
-                
-                if geojson['type'] == 'LineString':
-                    coords = geojson['coordinates']
-                elif geojson['type'] == 'MultiLineString':
-                    # For MultiLineString, return the first linestring
-                    coords = geojson['coordinates'][0] if geojson['coordinates'] else []
-                
-                # Simplify coordinates to reduce data size
-                # Keep every Nth point based on length
-                if len(coords) > 20:
-                    step = max(1, len(coords) // 10)  # Keep ~10 points max
-                    coords = coords[::step]
-                
-                return coords
-            except:
-                return []
-        
-        # Add coordinate paths to dataframe
-        st.write("🔄 Processing highway geometries...")
-        df['path'] = df['GEOJSON_GEOMETRY'].apply(parse_geojson_coordinates)
-        
-        # Filter out rows with empty paths
-        df_with_paths = df[df['path'].apply(len) > 0].copy()
-        
-        # Ensure all data is serializable for PyDeck
-        # Convert any numpy/pandas types to native Python types and handle NaN values
-        for col in df_with_paths.columns:
-            if col == 'path':  # Skip the path column
-                continue
-            try:
-                col_dtype = df_with_paths[col].dtype
-                if col_dtype == 'object':
-                    # Convert object columns to strings and handle NaN
-                    df_with_paths[col] = df_with_paths[col].astype(str).replace('nan', 'N/A')
-                elif 'float' in str(col_dtype):
-                    # Fill NaN values and convert to float
-                    df_with_paths[col] = df_with_paths[col].fillna(0).astype(float)
-                elif 'int' in str(col_dtype):
-                    # Fill NaN values and convert to int
-                    df_with_paths[col] = df_with_paths[col].fillna(0).astype(int)
-            except Exception as e:
-                # Skip problematic columns silently
-                continue
-        
-        # Estimate data size
-        total_coords = sum(len(path) for path in df_with_paths['path'])
-        estimated_size_mb = (total_coords * 16 * 2) / (1024 * 1024)  # Rough estimate
-        
-        st.write(f"📊 **Data Summary:**")
-        st.write(f"- Total linestrings loaded: {len(df):,}")
-        st.write(f"- Valid geometries for mapping: {len(df_with_paths):,}")
-        st.write(f"- Total coordinate points: {total_coords:,}")
-        st.write(f"- Estimated data size: {estimated_size_mb:.1f} MB")
-        
-        if estimated_size_mb > 25:
-            st.error(f"⚠️ Data size ({estimated_size_mb:.1f} MB) may exceed 32MB limit. Reduce highway count!")
-        elif estimated_size_mb > 15:
-            st.warning(f"⚠️ Data size ({estimated_size_mb:.1f} MB) is getting large. Consider reducing highway count.")
-        
-        if len(df_with_paths) == 0:
-            st.error("❌ No valid highway geometries found for mapping. Check your filters.")
-            st.stop()
-        
-        # Highway lines layer - GREEN roads with BLUE hover highlighting using PathLayer
-        highway_layer = pdk.Layer(
-            "PathLayer",
-            data=df_with_paths,
-            get_path='path',
-            get_color='[34, 139, 34, 200]',  # Forest Green with slightly more opacity
-            get_width=8,  # Doubled from 4 to 8 for much thicker lines
-            width_min_pixels=4,  # Doubled minimum width
-            width_max_pixels=20,  # Increased maximum width for hover
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[0, 100, 255, 220]  # Blue highlight on hover
+
+    with st.spinner("Processing highway geometries..."):
+        df_with_paths = build_paths(df)
+
+    if len(df_with_paths) == 0:
+        st.error("❌ No valid highway geometries found for mapping.")
+        st.stop()
+
+    # Weather summary for the selected hours, shown in every segment's tooltip
+    if not hourly_weather.empty:
+        weather_summary = {
+            "LATEST_DATE": str(hourly_weather["LATEST_DATE"].max()),
+            "TOTAL_PRECIPITATION": round(float(hourly_weather["RAIN_LWE"].sum()), 2),
+            "TOTAL_PRECIP_MINUTES": int(hourly_weather["MINUTES_OF_PRECIPITATION"].sum()),
+            "AVG_TEMPERATURE": round(float(hourly_weather["TEMPERATURE"].mean()), 1),
+            "AVG_WIND_SPEED": round(float(hourly_weather["WIND_SPEED"].mean()), 1),
+            "AVG_HUMIDITY": round(float(hourly_weather["HUMIDITY_RELATIVE"].mean()), 1),
+        }
+    else:
+        weather_summary = dict.fromkeys(
+            ["LATEST_DATE", "TOTAL_PRECIPITATION", "TOTAL_PRECIP_MINUTES",
+             "AVG_TEMPERATURE", "AVG_WIND_SPEED", "AVG_HUMIDITY"],
+            "N/A",
         )
-        layers.append(highway_layer)
-        
-        # No reference point needed for Los Angeles-only view
-        
-        # Set view state - use session state to preserve zoom/pan
-        # Add a unique key to prevent reset on rerun
-        view_state = pdk.ViewState(
-            latitude=st.session_state.map_view_state['latitude'],
-            longitude=st.session_state.map_view_state['longitude'],
-            zoom=st.session_state.map_view_state['zoom'],
-            pitch=st.session_state.map_view_state['pitch']
-        )
-        
-        # Create tooltip text for Los Angeles highways with weather data
-        hour_text = f"Hours {hour_range[0]}:00-{hour_range[1]}:00" if hour_range[0] != hour_range[1] else f"Hour {hour_range[0]}:00"
-        
-        tooltip_text = f"""Highway: {{SIGN1}} - {{SPEED_LIMIT}} mph speed limit
+
+    map_df = df_with_paths.assign(**weather_summary)
+    # Ensure all data is serializable for PyDeck
+    map_df["AVERAGE_ANNUAL_DAILY_TRAFFIC"] = map_df["AVERAGE_ANNUAL_DAILY_TRAFFIC"].fillna("N/A")
+    map_df["SIGN1"] = map_df["SIGN1"].fillna("N/A")
+    for col in ["MILES", "SPEED_LIMIT", "YEAR", "OBJECT_ID"]:
+        map_df[col] = pd.to_numeric(map_df[col], errors="coerce").fillna(0).astype(float)
+
+    total_coords = int(map_df["path"].apply(len).sum())
+    st.write(
+        f"✅ Mapped {len(map_df):,} of {len(df):,} highway segments "
+        f"({total_coords:,} coordinate points)"
+    )
+
+    # Highway lines layer - GREEN roads with BLUE hover highlighting using PathLayer
+    highway_layer = pdk.Layer(
+        "PathLayer",
+        data=map_df,
+        get_path="path",
+        get_color=[34, 139, 34, 200],
+        get_width=8,
+        width_min_pixels=4,
+        width_max_pixels=20,
+        pickable=True,
+        auto_highlight=True,
+        highlight_color=[0, 100, 255, 220],
+    )
+
+    view_state = pdk.ViewState(**st.session_state.map_view_state)
+
+    tooltip_text = f"""Highway: {{SIGN1}} - {{SPEED_LIMIT}} mph speed limit
 Segment Length: {{MILES}} miles
 Avg Daily Traffic: {{AVERAGE_ANNUAL_DAILY_TRAFFIC}} vehicles
-Date: {{LATEST_DATE}}
+Latest Weather Date: {{LATEST_DATE}}
 --- Weather Data ({hour_text}) ---
 Total Precipitation: {{TOTAL_PRECIPITATION}} in
 Precip Minutes: {{TOTAL_PRECIP_MINUTES}} min
 Avg Temperature: {{AVG_TEMPERATURE}}°F
 Avg Wind Speed: {{AVG_WIND_SPEED}} mph
 Avg Humidity: {{AVG_HUMIDITY}}%"""
-        
-        # Create deck with natural/satellite style map
-        deck = pdk.Deck(
-            layers=layers,
-            initial_view_state=view_state,
-            map_style='light',  # Light/natural style background
-            tooltip={"text": tooltip_text},
-            height=800
-        )
-        
-        st.pydeck_chart(deck, use_container_width=True, height=800, key="highway_map")
+
+    deck = pdk.Deck(
+        layers=[highway_layer],
+        initial_view_state=view_state,
+        map_style="light",
+        tooltip={"text": tooltip_text},
+        height=800,
+    )
+    st.pydeck_chart(deck, height=800, key="highway_map")
 
 with tab2:
-    hour_text = f"Hours {hour_range[0]}:00-{hour_range[1]}:00" if hour_range[0] != hour_range[1] else f"Hour {hour_range[0]}:00"
     st.subheader(f"Weather Trends - Los Angeles ({hour_text})")
-    
-    if not weather_df.empty:
-        # Group by hour for 24-hour trends
-        hourly_weather = weather_df.groupby('HOUR_OF_DAY').agg({
-            'HUMIDITY_RELATIVE': 'mean',
-            'TEMPERATURE': 'mean',
-            'WIND_SPEED': 'mean',
-            'WIND_GUST': 'mean',
-            'RAIN_LWE': 'sum',
-            'MINUTES_OF_PRECIPITATION': 'sum'
-        }).reset_index()
-        
-        # Create weather trend charts
+
+    if not hourly_weather.empty:
+        hour_axis = alt.X("HOUR_OF_DAY:O", title="Hour of Day")
         col1, col2 = st.columns(2)
-    
+
         with col1:
-            # Temperature and Humidity
-            fig_temp_humid = go.Figure()
-            fig_temp_humid.add_trace(go.Scatter(
-                x=hourly_weather['HOUR_OF_DAY'],
-                y=hourly_weather['TEMPERATURE'],
-                mode='lines+markers',
-                name='Temperature (°F)',
-                line=dict(color='red')
-            ))
-            fig_temp_humid.add_trace(go.Scatter(
-                x=hourly_weather['HOUR_OF_DAY'],
-                y=hourly_weather['HUMIDITY_RELATIVE'],
-                mode='lines+markers',
-                name='Humidity (%)',
-                yaxis='y2',
-                line=dict(color='blue')
-            ))
-            fig_temp_humid.update_layout(
-                title='Temperature & Humidity Over 24 Hours',
-                xaxis_title='Hour of Day',
-                yaxis=dict(title='Temperature (°F)', side='left'),
-                yaxis2=dict(title='Humidity (%)', side='right', overlaying='y'),
-                height=400
+            # Temperature and Humidity (dual axis)
+            base = alt.Chart(hourly_weather).encode(x=hour_axis)
+            temp_line = base.mark_line(point=True, color="red").encode(
+                y=alt.Y("TEMPERATURE:Q", title="Temperature (°F)", scale=alt.Scale(zero=False)),
+                tooltip=[alt.Tooltip("HOUR_OF_DAY:O", title="Hour"),
+                         alt.Tooltip("TEMPERATURE:Q", title="Temp (°F)", format=".1f")],
             )
-            st.plotly_chart(fig_temp_humid, use_container_width=True)
-            
+            humid_line = base.mark_line(point=True, color="blue").encode(
+                y=alt.Y("HUMIDITY_RELATIVE:Q", title="Humidity (%)", scale=alt.Scale(zero=False)),
+                tooltip=[alt.Tooltip("HOUR_OF_DAY:O", title="Hour"),
+                         alt.Tooltip("HUMIDITY_RELATIVE:Q", title="Humidity (%)", format=".1f")],
+            )
+            st.altair_chart(
+                alt.layer(temp_line, humid_line)
+                .resolve_scale(y="independent")
+                .properties(title="Temperature (red) & Humidity (blue) by Hour", height=400),
+                width="stretch",
+            )
+
             # Precipitation
-            fig_precip = px.bar(
-                hourly_weather,
-                x='HOUR_OF_DAY',
-                y='RAIN_LWE',
-                title='Precipitation by Hour',
-                labels={'RAIN_LWE': 'Precipitation (inches)', 'HOUR_OF_DAY': 'Hour of Day'}
+            st.altair_chart(
+                alt.Chart(hourly_weather).mark_bar().encode(
+                    x=hour_axis,
+                    y=alt.Y("RAIN_LWE:Q", title="Precipitation (inches)"),
+                    tooltip=[alt.Tooltip("HOUR_OF_DAY:O", title="Hour"),
+                             alt.Tooltip("RAIN_LWE:Q", title="Inches", format=".2f")],
+                ).properties(title="Precipitation by Hour", height=350),
+                width="stretch",
             )
-            st.plotly_chart(fig_precip, use_container_width=True)
-        
+
         with col2:
             # Wind Speed and Gusts
-            fig_wind = go.Figure()
-            fig_wind.add_trace(go.Scatter(
-                x=hourly_weather['HOUR_OF_DAY'],
-                y=hourly_weather['WIND_SPEED'],
-                mode='lines+markers',
-                name='Wind Speed (mph)',
-                line=dict(color='green')
-            ))
-            fig_wind.add_trace(go.Scatter(
-                x=hourly_weather['HOUR_OF_DAY'],
-                y=hourly_weather['WIND_GUST'],
-                mode='lines+markers',
-                name='Wind Gust (mph)',
-                line=dict(color='orange')
-            ))
-            fig_wind.update_layout(
-                title='Wind Speed & Gusts Over 24 Hours',
-                xaxis_title='Hour of Day',
-                yaxis_title='Speed (mph)',
-                height=400
+            wind_long = hourly_weather.melt(
+                id_vars="HOUR_OF_DAY",
+                value_vars=["WIND_SPEED", "WIND_GUST"],
+                var_name="MEASURE",
+                value_name="MPH",
             )
-            st.plotly_chart(fig_wind, use_container_width=True)
-            
+            wind_long["MEASURE"] = wind_long["MEASURE"].map(
+                {"WIND_SPEED": "Wind Speed (mph)", "WIND_GUST": "Wind Gust (mph)"}
+            )
+            st.altair_chart(
+                alt.Chart(wind_long).mark_line(point=True).encode(
+                    x=hour_axis,
+                    y=alt.Y("MPH:Q", title="Speed (mph)"),
+                    color=alt.Color(
+                        "MEASURE:N",
+                        title=None,
+                        scale=alt.Scale(range=["orange", "green"]),
+                        legend=alt.Legend(orient="bottom"),
+                    ),
+                    tooltip=[alt.Tooltip("HOUR_OF_DAY:O", title="Hour"), "MEASURE:N",
+                             alt.Tooltip("MPH:Q", format=".1f")],
+                ).properties(title="Wind Speed & Gusts by Hour", height=400),
+                width="stretch",
+            )
+
             # Precipitation Minutes
-            fig_precip_min = px.bar(
-                hourly_weather,
-                x='HOUR_OF_DAY',
-                y='MINUTES_OF_PRECIPITATION',
-                title='Minutes of Precipitation by Hour',
-                labels={'MINUTES_OF_PRECIPITATION': 'Minutes', 'HOUR_OF_DAY': 'Hour of Day'}
+            st.altair_chart(
+                alt.Chart(hourly_weather).mark_bar().encode(
+                    x=hour_axis,
+                    y=alt.Y("MINUTES_OF_PRECIPITATION:Q", title="Minutes"),
+                    tooltip=[alt.Tooltip("HOUR_OF_DAY:O", title="Hour"),
+                             alt.Tooltip("MINUTES_OF_PRECIPITATION:Q", title="Minutes")],
+                ).properties(title="Minutes of Precipitation by Hour", height=350),
+                width="stretch",
             )
-            st.plotly_chart(fig_precip_min, use_container_width=True)
-        
-        # Weather summary statistics - make horizontal
+
+        # Weather summary statistics
         st.write("**📅 Weather Summary:**")
         col1, col2, col3, col4 = st.columns(4)
         with col1:
@@ -446,63 +325,48 @@ with tab2:
             st.metric("Total Precipitation", f"{hourly_weather['RAIN_LWE'].sum():.2f} in")
         with col4:
             st.metric("Avg Wind Speed", f"{hourly_weather['WIND_SPEED'].mean():.1f} mph")
-    
     else:
         st.warning("No weather data available for Los Angeles.")
 
 with tab3:
     st.subheader("Highway Analytics")
-    
+
     col1, col2 = st.columns(2)
-    
+
     with col1:
-        # Linestring length distribution (moved to left)
-        fig_miles = px.histogram(
-            df, 
-            x='MILES', 
-            title='Linestring Length Distribution',
-            labels={'MILES': 'Linestring Length (miles)', 'count': 'Number of Linestrings'}
+        # Linestring length distribution (zoom/pan enabled, starts at 0-0.5 miles)
+        st.altair_chart(
+            alt.Chart(df).mark_bar().encode(
+                x=alt.X("MILES:Q", bin=alt.Bin(step=0.01), title="Linestring Length (miles)",
+                        scale=alt.Scale(domain=[0, 0.5])),
+                y=alt.Y("count():Q", title="Number of Linestrings"),
+            ).properties(title="Linestring Length Distribution", height=400).interactive(bind_y=False),
+            width="stretch",
         )
-        # Set initial x-axis range to 0-0.5 miles with scroll capability
-        fig_miles.update_layout(
-            xaxis=dict(
-                range=[0, 0.5],
-                title='Linestring Length (miles)'
-            ),
-            dragmode='pan'
-        )
-        fig_miles.update_xaxes(fixedrange=False)  # Enable horizontal scrolling
-        st.plotly_chart(fig_miles, use_container_width=True)
-        
-        # Data summary - make horizontal
+
         st.write("**📊 Data Summary:**")
         col_a, col_b, col_c, col_d = st.columns(4)
         with col_a:
-            if 'YEAR' in df.columns and df['YEAR'].notna().any():
-                year_data = df.dropna(subset=['YEAR'])
-                st.metric("Records w/ Year", f"{len(year_data):,}")
-            else:
-                st.metric("Records w/ Year", "0")
+            st.metric("Records w/ Year", f"{int(df['YEAR'].notna().sum()):,}")
         with col_b:
             st.metric("Longest Segment", f"{df['MILES'].max():.1f} mi")
         with col_c:
             st.metric("Shortest Segment", f"{df['MILES'].min():.1f} mi")
         with col_d:
             st.metric("Avg Segment", f"{df['MILES'].mean():.1f} mi")
-    
+
     with col2:
-        # Speed limit distribution (moved to right)
-        fig_speed = px.histogram(
-            df, 
-            x='SPEED_LIMIT', 
-            title='Speed Limit Distribution',
-            labels={'SPEED_LIMIT': 'Speed Limit (mph)', 'count': 'Number of Highways'}
+        # Speed limit distribution
+        st.altair_chart(
+            alt.Chart(df).mark_bar().encode(
+                x=alt.X("SPEED_LIMIT:Q", bin=alt.Bin(step=5), title="Speed Limit (mph)"),
+                y=alt.Y("count():Q", title="Number of Highways"),
+            ).properties(title="Speed Limit Distribution", height=400),
+            width="stretch",
         )
-        st.plotly_chart(fig_speed, use_container_width=True)
-        
-        # Speed limit statistics - make horizontal
+
         st.write("**📈 Speed Limit Statistics:**")
-        speed_stats = df[df['SPEED_LIMIT'] > 0]['SPEED_LIMIT']
+        speed_stats = df[df["SPEED_LIMIT"] > 0]["SPEED_LIMIT"]
         if len(speed_stats) > 0:
             col_a, col_b, col_c = st.columns(3)
             with col_a:
